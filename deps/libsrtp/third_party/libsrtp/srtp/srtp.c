@@ -235,6 +235,10 @@ static srtp_err_status_t srtp_cryptex_unprotect_init(
         *inuse = 0;
     }
 
+    if (stream->require_cryptex && !*inuse && hdr->x == 1) {
+        return srtp_err_status_cryptex_err;
+    }
+
     if (*inuse) {
         srtp_hdr_xtnd_t *xtn_hdr = srtp_get_rtp_xtn_hdr(hdr);
         *enc_start -=
@@ -664,7 +668,8 @@ static srtp_err_status_t srtp_stream_clone(
     srtp_session_keys_t *session_keys = NULL;
     const srtp_session_keys_t *template_session_keys = NULL;
 
-    debug_print(mod_srtp, "cloning stream (SSRC: 0x%08x)", (unsigned int) ntohl(ssrc));
+    debug_print(mod_srtp, "cloning stream (SSRC: 0x%08x)",
+                (unsigned int)ntohl(ssrc));
 
     /* allocate srtp stream and set str_ptr */
     str = (srtp_stream_ctx_t *)srtp_crypto_alloc(sizeof(srtp_stream_ctx_t));
@@ -2237,7 +2242,12 @@ static srtp_err_status_t srtp_unprotect_aead(srtp_ctx_t *ctx,
         return status;
     }
 
-    if (!(enc_start <= (uint8_t *)hdr + (*pkt_octet_len - tag_len - mki_size)))
+    /*
+     * the lengths are unsigned, so make sure the packet is large enough to
+     * hold the tag and the MKI before subtracting them from its length
+     */
+    if ((unsigned int)tag_len + mki_size > *pkt_octet_len ||
+        !(enc_start <= (uint8_t *)hdr + (*pkt_octet_len - tag_len - mki_size)))
         return srtp_err_status_parse_err;
     /*
      * We pass the tag down to the cipher when doing GCM mode
@@ -2298,6 +2308,17 @@ static srtp_err_status_t srtp_unprotect_aead(srtp_ctx_t *ctx,
     }
 
     if (xtn_hdr && session_keys->rtp_xtn_hdr_cipher) {
+        /*
+         * cryptex (RFC 9335) and RFC 6904 header extension encryption are
+         * not used together. After srtp_cryptex_unprotect() the extension
+         * header no longer follows the CSRC list: the pointer used below
+         * addresses the last CSRC, which the sender chose, and the element
+         * walk in srtp_process_header_encryption() is not bounded by the
+         * packet. Fail as the non-AEAD path and the CC == 0 case already do.
+         */
+        if (cryptex_inuse) {
+            return srtp_err_status_parse_err;
+        }
         /*
          * extensions header encryption RFC 6904
          */
@@ -2782,7 +2803,7 @@ srtp_err_status_t srtp_unprotect_mki(srtp_ctx_t *ctx,
         if (ctx->stream_template != NULL) {
             stream = ctx->stream_template;
             debug_print(mod_srtp, "using provisional stream (SSRC: 0x%08x)",
-                        (unsigned int) ntohl(hdr->ssrc));
+                        (unsigned int)ntohl(hdr->ssrc));
 
 /*
  * set estimated packet index to sequence number from header,
@@ -2903,6 +2924,13 @@ srtp_err_status_t srtp_unprotect_mki(srtp_ctx_t *ctx,
 #else
     est = be64_to_cpu(est << 16);
 #endif
+
+    /*
+     * the lengths are unsigned, so make sure the packet is large enough to
+     * hold the tag and the MKI before subtracting them from its length
+     */
+    if (tag_len + mki_size > (unsigned int)*pkt_octet_len)
+        return srtp_err_status_parse_err;
 
     /*
      * find starting point for decryption and length of data to be
@@ -4547,7 +4575,7 @@ srtp_err_status_t srtp_unprotect_rtcp_mki(srtp_t ctx,
 
             debug_print(mod_srtp,
                         "srtcp using provisional stream (SSRC: 0x%08x)",
-                        (unsigned int) ntohl(hdr->ssrc));
+                        (unsigned int)ntohl(hdr->ssrc));
         } else {
             /* no template stream, so we return an error */
             return srtp_err_status_no_ctx;
@@ -5128,6 +5156,7 @@ static int set_cryptex_from_template_cb(srtp_stream_t stream, void *raw_data)
     if (stream->session_keys[0].rtp_auth ==
         data->template->session_keys[0].rtp_auth) {
         stream->use_cryptex = data->template->use_cryptex;
+        stream->require_cryptex = data->template->require_cryptex;
     }
 
     return 0;
@@ -5149,6 +5178,9 @@ srtp_err_status_t srtp_set_stream_use_cryptex(srtp_t session,
         if (stream == NULL) {
             return srtp_err_status_bad_param;
         }
+        if (enable && stream->enc_xtn_hdr_count > 0) {
+            return srtp_err_status_bad_param;
+        }
         stream->use_cryptex = enable != 0;
         break;
     case ssrc_any_inbound:
@@ -5158,12 +5190,54 @@ srtp_err_status_t srtp_set_stream_use_cryptex(srtp_t session,
         if (session->stream_template == NULL) {
             return srtp_err_status_bad_param;
         }
+        if (enable && session->stream_template->enc_xtn_hdr_count > 0) {
+            return srtp_err_status_bad_param;
+        }
         session->stream_template->use_cryptex = enable != 0;
         data.template = session->stream_template;
         srtp_stream_list_for_each(session->stream_list,
                                   set_cryptex_from_template_cb, &data);
         break;
     }
+    default:
+        return srtp_err_status_bad_param;
+    }
+
+    return srtp_err_status_ok;
+}
+
+srtp_err_status_t srtp_set_stream_require_cryptex(srtp_t session,
+                                                  const srtp_ssrc_t *ssrc,
+                                                  int enable)
+{
+    srtp_stream_t stream;
+
+    if (session == NULL || ssrc == NULL) {
+        return srtp_err_status_bad_param;
+    }
+
+    switch (ssrc->type) {
+    case ssrc_specific:
+        stream = srtp_get_stream(session, htonl(ssrc->value));
+        if (stream == NULL) {
+            return srtp_err_status_bad_param;
+        }
+        stream->require_cryptex = enable != 0;
+        break;
+    case ssrc_any_inbound: {
+        struct set_cryptex_from_template_data data;
+
+        if (session->stream_template == NULL) {
+            return srtp_err_status_bad_param;
+        }
+        session->stream_template->require_cryptex = enable != 0;
+        data.template = session->stream_template;
+        srtp_stream_list_for_each(session->stream_list,
+                                  set_cryptex_from_template_cb, &data);
+        break;
+    }
+    case ssrc_any_outbound:
+        // Requiring cryptex is not possible for outbound SSRCs, fall through.
     default:
         return srtp_err_status_bad_param;
     }
