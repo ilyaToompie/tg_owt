@@ -194,6 +194,22 @@
           CVPixelBufferGetBaseAddressOfPlane(_pixelBuffer, 1));
       const int srcUVStride =
           CVPixelBufferGetBytesPerRowOfPlane(_pixelBuffer, 1);
+      if (srcY == nullptr || srcUV == nullptr) {
+        libyuv::I420Rect(i420Buffer.mutableDataY,
+                         i420Buffer.strideY,
+                         i420Buffer.mutableDataU,
+                         i420Buffer.strideU,
+                         i420Buffer.mutableDataV,
+                         i420Buffer.strideV,
+                         0,
+                         0,
+                         i420Buffer.width,
+                         i420Buffer.height,
+                         0,
+                         128,
+                         128);
+        break;
+      }
 
       // Crop just by modifying pointers.
       srcY += srcYStride * _cropY + _cropX;
@@ -327,6 +343,12 @@
   const uint8_t* srcUV = static_cast<uint8_t*>(
       CVPixelBufferGetBaseAddressOfPlane(_pixelBuffer, 1));
   const int srcUVStride = CVPixelBufferGetBytesPerRowOfPlane(_pixelBuffer, 1);
+  if (srcY == nullptr || srcUV == nullptr || dstY == nullptr ||
+      dstUV == nullptr) {
+    CVPixelBufferUnlockBaseAddress(_pixelBuffer, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferUnlockBaseAddress(outputPixelBuffer, 0);
+    return;
+  }
 
   // Crop just by modifying pointers.
   srcY += srcYStride * _cropY + _cropX;
