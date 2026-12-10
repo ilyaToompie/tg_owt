@@ -2375,7 +2375,7 @@ bool AudioDeviceMac::CaptureWorkerThread() {
   engineBuffer.mNumberBuffers = 1;  // Interleaved channels.
   engineBuffer.mBuffers->mNumberChannels = _inDesiredFormat.mChannelsPerFrame;
   engineBuffer.mBuffers->mDataByteSize =
-      _inDesiredFormat.mBytesPerPacket * noRecSamples;
+      static_cast<UInt32>(recordBuffer.size() * sizeof(SInt16));
   engineBuffer.mBuffers->mData = recordBuffer.data();
 
   err = AudioConverterFillComplexBuffer(_captureConverter, inConverterProc,
